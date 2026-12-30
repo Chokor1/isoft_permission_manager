@@ -342,36 +342,44 @@ def get_user_overview(user):
 	return overview
 
 
+DOCTYPE_RIGHTS = (
+	"read", "write", "create", "delete", "submit", "cancel", "amend",
+	"print", "email", "report", "export", "share",
+)
+
+
+def _doctype_access(user_roles):
+	"""Level-0 rights per doctype, resolved the way frappe enforces them.
+
+	Once a doctype has any Custom DocPerm row (i.e. it was edited in Role
+	Permission Manager) those rows REPLACE its standard DocPerm - they are not
+	added to them, and the standard rows stay behind in tabDocPerm. Frappe never
+	applies Custom DocPerm to child tables or its own permission doctypes (see
+	Meta.set_custom_permissions). Every user also holds the implicit All and
+	Guest roles, which are not in their Has Role table.
+	"""
+	from frappe.permissions import get_doctypes_with_custom_docperms, get_perms_for
+
+	roles = list(set(user_roles) | {"All", "Guest"})
+	custom = set(get_doctypes_with_custom_docperms())
+	custom -= set(frappe.get_all("DocType", filters={"istable": 1}, pluck="name"))
+	custom -= {"DocType", "DocField", "DocPerm", "Custom DocPerm"}
+
+	perms = [p for p in get_perms_for(roles) if p.parent not in custom]
+	perms += [p for p in get_perms_for(roles, "Custom DocPerm") if p.parent in custom]
+
+	access = {}
+	for p in perms:
+		row = access.setdefault(p.parent, frappe._dict({"doctype": p.parent, **{k: 0 for k in DOCTYPE_RIGHTS}}))
+		for k in DOCTYPE_RIGHTS:
+			row[k] = max(row[k], cint(p.get(k)))
+	return [access[dt] for dt in sorted(access, key=str.lower) if access[dt].read]
+
+
 def _access_summary(user_roles, with_pages_reports=True):
-	if not user_roles:
-		return {"doctype_access": [], "pages": [], "reports": []}
+	doctype_access = _doctype_access(user_roles)
 
-	doctype_access = frappe.db.sql(
-		"""
-		SELECT parent AS doctype,
-			MAX(`read`) AS `read`, MAX(`write`) AS `write`,
-			MAX(`create`) AS `create`, MAX(`delete`) AS `delete`,
-			MAX(`submit`) AS `submit`, MAX(`cancel`) AS `cancel`, MAX(`amend`) AS `amend`,
-			MAX(`print`) AS `print`, MAX(`email`) AS `email`, MAX(`report`) AS `report`,
-			MAX(`export`) AS `export`, MAX(`share`) AS `share`
-		FROM (
-			SELECT parent, `read`, `write`, `create`, `delete`, `submit`, `cancel`, `amend`,
-				`print`, `email`, `report`, `export`, `share`
-			FROM `tabDocPerm` WHERE role IN %(roles)s AND permlevel = 0
-			UNION ALL
-			SELECT parent, `read`, `write`, `create`, `delete`, `submit`, `cancel`, `amend`,
-				`print`, `email`, `report`, `export`, `share`
-			FROM `tabCustom DocPerm` WHERE role IN %(roles)s AND permlevel = 0
-		) t
-		GROUP BY parent
-		HAVING MAX(`read`) = 1
-		ORDER BY parent
-		""",
-		{"roles": tuple(user_roles)},
-		as_dict=True,
-	)
-
-	if not with_pages_reports:
+	if not user_roles or not with_pages_reports:
 		return {"doctype_access": doctype_access, "pages": [], "reports": []}
 
 	pages = [
